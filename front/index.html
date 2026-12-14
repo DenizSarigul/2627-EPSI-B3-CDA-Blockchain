@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TraceLot</title>
+  <style>
+    :root { --bord:#d0d5dd; --fond:#f7f8fa; --ok:#067647; --err:#b42318; --att:#b54708; --accent:#1d4ed8; }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; max-width: 860px; margin: 0 auto; padding: 1rem; color:#101828; }
+    h1 { margin-bottom: .2rem; }
+    section { border:1px solid var(--bord); border-radius:10px; padding:1rem; margin:1rem 0; background:var(--fond); }
+    h2 { margin:0 0 .6rem; font-size:1.1rem; }
+    label { display:block; font-size:.9rem; margin:.5rem 0 .2rem; }
+    input[type=text] { width:100%; padding:.5rem; border:1px solid var(--bord); border-radius:6px; font-family:monospace; }
+    button { padding:.5rem .9rem; border:0; border-radius:6px; background:var(--accent); color:#fff; cursor:pointer; margin:.4rem .4rem 0 0; }
+    button:disabled { background:#98a2b3; cursor:not-allowed; }
+    .badge { display:inline-block; padding:.1rem .5rem; border-radius:999px; background:#e0e7ff; margin-right:.3rem; font-size:.85rem; }
+    #statut { padding:.6rem .8rem; border-radius:6px; margin-top:.6rem; display:none; word-break:break-all; }
+    #statut.ok { display:block; background:#ecfdf3; color:var(--ok); }
+    #statut.erreur { display:block; background:#fef3f2; color:var(--err); }
+    #statut.attente { display:block; background:#fffaeb; color:var(--att); }
+    table { width:100%; border-collapse:collapse; margin-top:.6rem; font-size:.9rem; }
+    th, td { text-align:left; padding:.4rem; border-bottom:1px solid var(--bord); word-break:break-all; }
+    .petit { font-size:.8rem; color:#475467; }
+  </style>
+</head>
+<body>
+  <h1>TraceLot</h1>
+  <p class="petit">Registre de traçabilité de lots. La consultation ne nécessite pas de wallet ; les déclarations d'étapes sont signées avec MetaMask.</p>
+
+  <!-- EF-10 : connexion du wallet, adresse et rôle -->
+  <section>
+    <h2>1. Connexion</h2>
+    <label for="adresseContrat">Adresse du contrat déployé</label>
+    <input type="text" id="adresseContrat" placeholder="0x..." />
+    <button id="btnConnexion">Connecter MetaMask</button>
+    <div id="infosCompte" class="petit"></div>
+    <div id="roles"></div>
+  </section>
+
+  <!-- EF-11 : déclaration d'une étape -->
+  <section>
+    <h2>2. Déclarer une étape</h2>
+    <label for="refDeclaration">Référence du lot (31 caractères max, aucune donnée personnelle)</label>
+    <input type="text" id="refDeclaration" placeholder="LOT-001" maxlength="31" />
+    <label for="fichier">Document du lot, facultatif (EF-15 : l'empreinte est calculée dans le navigateur, le fichier n'est pas envoyé)</label>
+    <input type="file" id="fichier" />
+    <div id="empreinte" class="petit"></div>
+    <button id="btnCreer" disabled>Créer le lot (producteur)</button>
+    <button id="btnPrise" disabled>Prendre en charge (transporteur)</button>
+    <button id="btnRecep" disabled>Réceptionner (distributeur)</button>
+    <!-- ENF-09 : état de la transaction -->
+    <div id="statut" role="status"></div>
+  </section>
+
+  <!-- EF-12 : recherche d'un lot -->
+  <section>
+    <h2>3. Consulter un lot</h2>
+    <label for="refRecherche">Référence du lot</label>
+    <input type="text" id="refRecherche" placeholder="LOT-001" maxlength="31" />
+    <button id="btnRecherche">Rechercher</button>
+    <div id="resultat"></div>
+  </section>
+
+  <!-- EF-14 : étapes en direct -->
+  <section>
+    <h2>4. Étapes déclarées en direct</h2>
+    <p class="petit">Se met à jour à chaque événement, sans recharger la page (après connexion).</p>
+    <table>
+      <thead><tr><th>Lot</th><th>Acteur</th><th>Nouvel état</th></tr></thead>
+      <tbody id="flux"></tbody>
+    </table>
+  </section>
+
+  <script type="module">
+    import {
+      BrowserProvider, JsonRpcProvider, Contract, Interface,
+      encodeBytes32String, decodeBytes32String, id, isAddress, keccak256, ZeroHash, ZeroAddress
+    } from "https://cdn.jsdelivr.net/npm/ethers@6.14.0/+esm";
+
+    // ABI minimale, au format lisible par ethers (aucune copie du JSON nécessaire)
+    const ABI = [
+      "function hasRole(bytes32 role, address account) view returns (bool)",
+      "function creerLot(bytes32 refLot, bytes32 empreinteDocument)",
+      "function prendreEnCharge(bytes32 refLot)",
+      "function receptionner(bytes32 refLot)",
+      "function getLot(bytes32 refLot) view returns (tuple(uint8 etat, uint64 dateCreation, uint64 datePriseEnCharge, uint64 dateLivraison, address producteur, address transporteur, address distributeur, bytes32 empreinteDocument))",
+      "event EtapeDeclaree(bytes32 indexed refLot, address indexed acteur, uint8 nouvelEtat)",
+      "error RoleManquant(address compte, bytes32 role)",
+      "error LotInconnu(bytes32 refLot)",
+      "error LotDejaExistant(bytes32 refLot)",
+      "error EtapeHorsOrdre(bytes32 refLot, uint8 etatActuel)",
+      "error AccessControlUnauthorizedAccount(address account, bytes32 neededRole)"
+    ];
+    const iface = new Interface(ABI);
+
+    const ETATS = ["Inexistant", "Créé", "En transit", "Livré"];
+    const ROLES = {
+      admin: { hash: ZeroHash, nom: "Administrateur" },
+      producteur: { hash: id("PRODUCTEUR_ROLE"), nom: "Producteur" },
+      transporteur: { hash: id("TRANSPORTEUR_ROLE"), nom: "Transporteur" },
+      distributeur: { hash: id("DISTRIBUTEUR_ROLE"), nom: "Distributeur" }
+    };
+
+    const $ = (s) => document.querySelector(s);
+    const esc = (v) => String(v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+    let provider = null;
+    let signer = null;
+    let contratEcriture = null;
+    let empreinte = ZeroHash;
+
+    // ---------- Messages d'erreur (EF-13) ----------
+    const nomRole = (hash) => Object.values(ROLES).find((r) => r.hash === hash)?.nom ?? "inconnu";
+    const MESSAGES = {
+      RoleManquant: (a) => `Votre adresse n'a pas le rôle requis pour cette étape (rôle ${nomRole(a.role)}).`,
+      LotInconnu: () => "Aucun lot ne porte cette référence.",
+      LotDejaExistant: () => "Un lot existe déjà avec cette référence.",
+      EtapeHorsOrdre: (a) => `Étape impossible : le lot est actuellement « ${ETATS[Number(a.etatActuel)]} ». L'ordre est Créé, En transit, Livré.`,
+      AccessControlUnauthorizedAccount: () => "Action réservée à l'administrateur du consortium."
+    };
+
+    function expliquerErreur(err) {
+      // Signature refusée dans le wallet
+      if (err?.code === 4001 || err?.code === "ACTION_REJECTED" || err?.info?.error?.code === 4001) {
+        return "Signature refusée dans le wallet : aucune transaction n'a été envoyée.";
+      }
+      let decode = err?.revert ?? null;
+      if (!decode) {
+        const data = err?.data ?? err?.error?.data ?? err?.info?.error?.data ?? err?.info?.error?.data?.data;
+        if (typeof data === "string" && data.startsWith("0x")) {
+          try {
+            const p = iface.parseError(data);
+            if (p) decode = { name: p.name, args: p.args };
+          } catch { /* erreur inconnue */ }
+        }
+      }
+      if (decode && MESSAGES[decode.name]) return MESSAGES[decode.name](decode.args);
+      if (err?.code === "CALL_EXCEPTION") return "Le contrat a refusé l'opération.";
+      return "Erreur inattendue : " + (err?.shortMessage ?? err?.message ?? err);
+    }
+
+    // ---------- Statut de transaction (ENF-09) ----------
+    function statut(message, type) {
+      const el = $("#statut");
+      el.textContent = message;
+      el.className = type;
+    }
+
+    // ---------- Utilitaires ----------
+    function lireRef(selecteur) {
+      const texte = $(selecteur).value.trim();
+      if (!texte) throw new Error("Saisissez une référence de lot.");
+      try {
+        return encodeBytes32String(texte);
+      } catch {
+        throw new Error("La référence est trop longue (31 caractères maximum).");
+      }
+    }
+
+    function adresseContrat() {
+      const a = $("#adresseContrat").value.trim();
+      if (!isAddress(a)) throw new Error("Adresse de contrat invalide.");
+      localStorage.setItem("tracelot:adresse", a);
+      return a;
+    }
+
+    function contratLecture() {
+      const lecteur = provider ?? (window.ethereum ? new BrowserProvider(window.ethereum) : new JsonRpcProvider("http://127.0.0.1:8545"));
+      return new Contract(adresseContrat(), ABI, lecteur);
+    }
+
+    const formaterDate = (ts) => (ts === 0n ? "—" : new Date(Number(ts) * 1000).toLocaleString("fr-FR"));
+    const lireRefAffichee = (b32) => { try { return decodeBytes32String(b32); } catch { return b32; } };
+
+    // ---------- EF-10 : connexion ----------
+    async function connecter() {
+      try {
+        if (!window.ethereum) throw new Error("MetaMask n'est pas installé dans ce navigateur.");
+        const adresse = adresseContrat();
+        provider = new BrowserProvider(window.ethereum);
+        await provider.send("eth_requestAccounts", []);
+        signer = await provider.getSigner();
+
+        if ((await provider.getCode(adresse)) === "0x") {
+          throw new Error("Aucun contrat à cette adresse sur le réseau sélectionné. Réseau local redémarré ? Redéployez et recopiez l'adresse.");
+        }
+        contratEcriture = new Contract(adresse, ABI, signer);
+
+        const moi = await signer.getAddress();
+        const reseau = await provider.getNetwork();
+        $("#infosCompte").textContent = `Adresse connectée : ${moi} · réseau (chainId) : ${reseau.chainId}`;
+        await afficherRoles(moi);
+        ecouterEvenements();
+      } catch (err) {
+        $("#infosCompte").textContent = "";
+        statut(err instanceof Error && !err.code ? err.message : expliquerErreur(err), "erreur");
+      }
+    }
+
+    async function afficherRoles(moi) {
+      const possedes = {};
+      for (const [cle, r] of Object.entries(ROLES)) {
+        possedes[cle] = await contratEcriture.hasRole(r.hash, moi);
+      }
+      const noms = Object.entries(ROLES).filter(([cle]) => possedes[cle]).map(([, r]) => r.nom);
+      $("#roles").innerHTML = noms.length
+        ? noms.map((n) => `<span class="badge">${esc(n)}</span>`).join("")
+        : '<span class="badge">Aucun rôle</span> <span class="petit">Demandez à l\'administrateur de vous en attribuer un.</span>';
+      $("#btnCreer").disabled = !possedes.producteur;
+      $("#btnPrise").disabled = !possedes.transporteur;
+      $("#btnRecep").disabled = !possedes.distributeur;
+    }
+
+    // ---------- EF-11 : déclaration d'une étape ----------
+    async function declarer(fonction) {
+      try {
+        const ref = lireRef("#refDeclaration");
+        statut("Confirmez la transaction dans MetaMask…", "attente");
+        const tx = fonction === "creerLot"
+          ? await contratEcriture.creerLot(ref, empreinte)
+          : await contratEcriture[fonction](ref);
+        statut(`Transaction envoyée, en attente de confirmation… (hash : ${tx.hash})`, "attente");
+        const recu = await tx.wait();
+        statut(`Confirmée. Hash : ${tx.hash} · bloc n°${recu.blockNumber}`, "ok");
+      } catch (err) {
+        statut(err instanceof Error && !err.code ? err.message : "Refusée : " + expliquerErreur(err), "erreur");
+      }
+    }
+
+    // ---------- EF-15 : empreinte calculée dans le navigateur ----------
+    $("#fichier").addEventListener("change", async (e) => {
+      const f = e.target.files[0];
+      if (!f) { empreinte = ZeroHash; $("#empreinte").textContent = ""; return; }
+      empreinte = keccak256(new Uint8Array(await f.arrayBuffer()));
+      $("#empreinte").textContent = `Empreinte (keccak256) : ${empreinte}`;
+    });
+
+    // ---------- EF-12 : recherche d'un lot ----------
+    async function rechercher() {
+      const zone = $("#resultat");
+      try {
+        const lot = await contratLecture().getLot(lireRef("#refRecherche"));
+        const ligne = (nom, acteur, date) =>
+          `<tr><td>${nom}</td><td>${acteur === ZeroAddress ? "—" : esc(acteur)}</td><td>${esc(formaterDate(date))}</td></tr>`;
+        zone.innerHTML = `
+          <p><strong>État courant :</strong> <span class="badge">${esc(ETATS[Number(lot.etat)])}</span></p>
+          <table>
+            <thead><tr><th>Étape</th><th>Acteur</th><th>Date</th></tr></thead>
+            <tbody>
+              ${ligne("Création", lot.producteur, lot.dateCreation)}
+              ${ligne("Prise en charge", lot.transporteur, lot.datePriseEnCharge)}
+              ${ligne("Livraison", lot.distributeur, lot.dateLivraison)}
+            </tbody>
+          </table>
+          ${lot.empreinteDocument !== ZeroHash ? `<p class="petit">Empreinte du document : ${esc(lot.empreinteDocument)}</p>` : ""}`;
+      } catch (err) {
+        zone.innerHTML = `<p style="color:#b42318">${esc(err instanceof Error && !err.code ? err.message : expliquerErreur(err))}</p>`;
+      }
+    }
+
+    // ---------- EF-14 : événements en direct ----------
+    function ecouterEvenements() {
+      contratEcriture.removeAllListeners();
+      contratEcriture.on("EtapeDeclaree", (refLot, acteur, nouvelEtat) => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td>${esc(lireRefAffichee(refLot))}</td><td>${esc(acteur)}</td><td>${esc(ETATS[Number(nouvelEtat)])}</td>`;
+        $("#flux").prepend(tr);
+        // Met à jour les boutons si l'événement vient de nous
+        signer?.getAddress().then(afficherRoles).catch(() => {});
+      });
+    }
+
+    // ---------- Branchements ----------
+    $("#adresseContrat").value = localStorage.getItem("tracelot:adresse") ?? "";
+    $("#btnConnexion").addEventListener("click", connecter);
+    $("#btnCreer").addEventListener("click", () => declarer("creerLot"));
+    $("#btnPrise").addEventListener("click", () => declarer("prendreEnCharge"));
+    $("#btnRecep").addEventListener("click", () => declarer("receptionner"));
+    $("#btnRecherche").addEventListener("click", rechercher);
+
+    // Changement de compte ou de réseau dans MetaMask : on recharge proprement
+    window.ethereum?.on?.("accountsChanged", () => location.reload());
+    window.ethereum?.on?.("chainChanged", () => location.reload());
+  </script>
+</body>
+</html>
